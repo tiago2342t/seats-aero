@@ -1,4 +1,3 @@
-# 1. Pares Origen-Destino (O-D Pairs)
 routes:
   - origin: LHR
     destination: DFW
@@ -17,20 +16,17 @@ routes:
   - origin: PHL
     destination: LHR
 
-# 2. Programas de Lealtad a Scrapear
 target_programs:
   - American
   - Alaska
   - Virgin
   - Smiles
-  # Agrega otros programas de interés aquí (ej. United, Delta)
 
-# 3. Lógica de Ventana de Fechas (en días)
 date_logic:
-  min_days_ahead: 7         # Empezar a buscar a 7 días de hoy
-  max_days_ahead: 365       # Buscar hasta 365 días en el futuro
+  min_days_ahead: 7
+  max_days_ahead: 60
   
-  short_term_days: 30       # Definimos el corto plazo hasta 30 días
-  short_term_frequency: 1   # Frecuencia de búsqueda diaria (cada 1 día)
+  short_term_days: 30
+  short_term_frequency: 1
   
-  long_term_frequency: 7    # Frecuencia semanal después de 30 días
+  long_term_frequency: 7

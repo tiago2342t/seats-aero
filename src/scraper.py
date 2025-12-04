@@ -4,16 +4,13 @@ import asyncio
 import re
 import json
 from playwright.async_api import async_playwright
+from playwright.sync_api import TimeoutError
 from datetime import datetime, timedelta, timezone
-
-# Importación del módulo de entrega (debe estar en el mismo directorio 'src/')
-from . import drive_uploader
-
-# ----------------------------------------------------
-# 1. Carga de Configuración
-# ----------------------------------------------------
+# from . import drive_uploader
 
 
+
+# Carga de Configuración
 def load_config(config_path='config/config.yaml'):
     """Carga y devuelve los parámetros de configuración desde un archivo YAML."""
     try:
@@ -26,11 +23,8 @@ def load_config(config_path='config/config.yaml'):
         print(f"ERROR al cargar la configuración: {e}")
         return None
 
-# ----------------------------------------------------
+
 # 2. Lógica de Ventana de Fechas
-# ----------------------------------------------------
-
-
 def calculate_dates_to_scrape(date_logic):
     """Calcula una lista de fechas de salida a scrapear."""
     dates_list = set()
@@ -61,11 +55,8 @@ def calculate_dates_to_scrape(date_logic):
 
     return sorted(list(dates_list))
 
-# ----------------------------------------------------
-# 3. Lógica de Normalización de Datos
-# ----------------------------------------------------
 
-
+# Logica de Normalización de Datos
 def normalize_last_updated(raw_string, run_timestamp_utc_str):
     """Convierte 'x units ago' a un timestamp UTC absoluto (ISO 8601 con Z)."""
     now_utc = datetime.fromisoformat(
@@ -119,37 +110,118 @@ def parse_pricing_raw(raw_string):
     return data
 
 
-# ----------------------------------------------------
-# 4. Interacción con Playwright (Búsqueda)
-# ----------------------------------------------------
+# Interaccion con Playwright
 async def perform_search(page, origin, destination, departure_date):
-    """Navega y ejecuta una búsqueda de vuelo."""
+    """
+    Navega a la página base, limpia todas las selecciones por defecto,
+    formatea la fecha y ejecuta una búsqueda robusta a las traducciones y errores de servidor.
+    """
     base_url = "https://seats.aero/"
+
     try:
         await page.goto(base_url, wait_until='domcontentloaded')
+
         print(f"  Rellenando: {origin} -> {destination} ({departure_date})")
 
-        # Selectores TENTATIVOS
-        await page.fill('input[placeholder="From"]', origin)
-        await page.fill('input[placeholder="To"]', destination)
-        await page.fill('input[placeholder="Departure date"]', departure_date)
+        # === 1. LIMPIEZA UNIVERSAL DE SELECCIONES POR DEFECTO ===
+        deselect_buttons_locator = page.locator("button.vs__deselect")
+        initial_count = await deselect_buttons_locator.count()
 
-        await page.click('button:has-text("Search")')
+        if initial_count > 0:
+            print(
+                f"  -> Se encontraron {initial_count} selecciones por defecto. Limpiando...")
+            for i in range(initial_count):
+                await deselect_buttons_locator.first.click()
+                await page.wait_for_timeout(200)
+            print("  -> Limpieza de campos (Origen y Destino) completada exitosamente.")
 
-        results_selector = 'table.results-table'
-        await page.wait_for_selector(results_selector, timeout=30000)
+        # === 2. INTERACCIÓN DE CAMPOS CON CAMPOS LIMPIOS (ORIGEN) ===
+        origin_combobox_selector = "//label[text()='Desde']/following-sibling::div[@dir='auto'] | //label[text()='From']/following-sibling::div[@dir='auto']"
+        origin_input_selector = origin_combobox_selector + \
+            "//input[@class='vs__search']"
 
-        print(
-            f"  ✅ Resultados cargados para {origin}-{destination} en {departure_date}")
-        return True
+        origin_combobox_locator = page.locator(origin_combobox_selector)
+        origin_input_locator = page.locator(origin_input_selector)
+
+        await origin_combobox_locator.click(timeout=10000)
+        await origin_input_locator.wait_for(state='visible', timeout=5000)
+        await origin_input_locator.type(origin)
+
+        await page.wait_for_timeout(500)
+        await page.keyboard.press('Enter')
+
+        # === 3. INTERACCIÓN DE CAMPOS CON CAMPOS LIMPIOS (DESTINO) ===
+        destination_labels = ['A', 'To', 'Destino', 'Hasta']
+        label_conditions = [
+            f"//label[text()='{label}']/following-sibling::div[@dir='auto']" for label in destination_labels]
+        destination_combobox_selector = " | ".join(label_conditions)
+        destination_input_selector = destination_combobox_selector + \
+            "//input[@class='vs__search']"
+
+        destination_combobox_locator = page.locator(
+            destination_combobox_selector)
+        destination_input_locator = page.locator(destination_input_selector)
+
+        await destination_combobox_locator.click(timeout=10000)
+        await destination_input_locator.wait_for(state='visible', timeout=5000)
+        await destination_input_locator.type(destination)
+
+        await page.wait_for_timeout(500)
+        await page.keyboard.press('Enter')
+
+        # === 4. Campo Fecha (Corrección de Formato y Confirmación) ===
+
+        # El sistema espera 'MM/DD/YYYY' (ej: 12/10/2025)
+        try:
+            year, month, day = departure_date.split('-')
+            formatted_date = f"{month}/{day}/{year}"
+        except:
+            formatted_date = departure_date
+
+        # Selector del input basado en la estructura del HTML
+        date_input_selector = 'label:has-text("Fecha de salida") + div input'
+
+        await page.click(date_input_selector)
+        await page.fill(date_input_selector, formatted_date)
+
+        await page.keyboard.press('Enter')
+
+        # === 5. Botón de Búsqueda (Uso del selector type="submit" para máxima fiabilidad) ===
+
+        # Esperamos un segundo para que los componentes confirmen sus valores antes de enviar.
+        await page.wait_for_timeout(1000)
+
+        # Selector más robusto para el botón de envío
+        search_button_selector = 'button[type="submit"]'
+
+        await page.click(search_button_selector)
+
+        # === 6. Esperar Resultados (Manejo de "No Hay Vuelos") ===
+        results_selector = 'table.dataTable'
+
+        try:
+            # Esperamos la tabla. Si no aparece en 30s, es que no hay resultados.
+            await page.wait_for_selector(results_selector, timeout=30000)
+
+            # Si el selector aparece, el resultado se carga
+            print(
+                f"  ✅ Resultados cargados para {origin}-{destination} en {departure_date}")
+            return True
+
+        except TimeoutError:
+            # Captura el caso de "No hay vuelos" y continúa
+            print(
+                f"  ⚠️ No se encontraron resultados (tabla de vuelos no visible) para {origin}-{destination} en {departure_date}. Continuar.")
+            return True
+
     except Exception as e:
-        print(f"  ❌ ERROR en la búsqueda: {e}")
+        # Captura errores críticos de interacción (ej. no encuentra el campo de origen/destino)
+        print(
+            f"  ❌ ERROR crítico durante la interacción {origin}-{destination} ({departure_date}). Error: {e}")
         return False
 
 
-# ----------------------------------------------------
-# 5. Extracción y Paginación (Lógica Central)
-# ----------------------------------------------------
+# Extraccion y Paginacion
 async def extract_flight_data(page, origin, destination, departure_date, target_programs, run_timestamp_utc):
     """Extrae datos de la tabla, abre modales, maneja paginación y normaliza."""
 
@@ -247,9 +319,7 @@ async def extract_flight_data(page, origin, destination, departure_date, target_
     return scraped_flights
 
 
-# ----------------------------------------------------
-# 6. Módulo Principal de Ejecución Asíncrona
-# ----------------------------------------------------
+# 6. Modulo principal de ejecucion asincrona
 async def run_scraper_async(run_timestamp_utc):
     """Orquesta la carga de configuración y el ciclo de scraping principal."""
 
@@ -266,7 +336,7 @@ async def run_scraper_async(run_timestamp_utc):
         f"Total de rutas: {len(routes)}. Total de fechas: {len(dates_to_scrape)}")
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
+        browser = await p.chromium.launch(headless=False)
         context = await browser.new_context()
         page = await context.new_page()
 
@@ -304,18 +374,44 @@ async def run_scraper_async(run_timestamp_utc):
     print(
         f"\nPROCESO FINALIZADO. Resultados totales recolectados: {len(all_flights_data)}")
 
-    # LLAMADA A LA ENTREGA DE GOOGLE DRIVE
+    # Para test locales
     if final_output["origin_dest_pairs"]:
+
+        output_dir = 'output'
+
         try:
-            drive_uploader.deliver_json_to_drive(
-                run_timestamp_utc, final_output)
+            os.makedirs(output_dir, exist_ok=True)
         except Exception as e:
-            print(f"ADVERTENCIA: Falló la entrega a Google Drive: {e}")
+            print(
+                f"❌ ERROR al crear la carpeta '{output_dir}': {e}. Guardando en la raíz.")
+            output_dir = '.'
+
+        timestamp_formatted = run_timestamp_utc.replace(
+            'T', '_').replace(':', '').replace('-', '').replace('Z', '')
+        file_name = f"output_LOCAL_TEST_{timestamp_formatted}.json"
+        full_path = os.path.join(output_dir, file_name)
+
+        try:
+            with open(full_path, 'w', encoding='utf-8') as f:
+                json.dump(final_output, f, ensure_ascii=False, indent=4)
+
+            print(f"✅ ÉXITO: Archivo de prueba guardado en: {full_path}")
+
+        except Exception as e:
+            print(f"❌ ERROR al guardar el archivo JSON localmente: {e}")
+    else:
+        print("No se encontraron resultados de vuelos para guardar.")
+
+    # LLAMADA A LA ENTREGA DE GOOGLE DRIVE
+    # if final_output["origin_dest_pairs"]:
+    #     try:
+    #         drive_uploader.deliver_json_to_drive(
+    #             run_timestamp_utc, final_output)
+    #     except Exception as e:
+    #         print(f"ADVERTENCIA: Falló la entrega a Google Drive: {e}")
 
 
-# ----------------------------------------------------
-# 7. Bloque de Ejecución (Main)
-# ----------------------------------------------------
+# Main
 if __name__ == "__main__":
     run_timestamp_utc = datetime.now(
         timezone.utc).isoformat().replace('+00:00', 'Z')
